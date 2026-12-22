@@ -1,6 +1,6 @@
 ---
 name: software-dev-process
-description: 管理聚合文档、确定性状态和评审闭环的软件开发生命周期。用于用户明确调用 sdlc-design-1、sdlc-design-2、sdlc-implement、sdlc-test、sdlc-debug、sdlc-solo、sdlc-script、sdlc-close、sdlc-history，或明确要求按标准 SDLC 推进、关闭流程、同步 AI 登记及查询历史时。sdlc-debug 和 sdlc-script 只在用户显式调用时触发；普通局部 Bug 和低风险脚本直接处理。强制校验阶段状态、待确认项、改动边界和验证证据。
+description: 管理聚合文档、确定性状态和评审闭环的软件开发生命周期。用于用户明确调用 sdlc-design-1、sdlc-design-2、sdlc-implement、sdlc-fast、sdlc-test、sdlc-debug、sdlc-solo、sdlc-script、sdlc-close、sdlc-history，明确要求按标准/快速 SDLC 推进、关闭流程、同步 AI 登记及查询历史，或用户在开发任务开始前确认走 Fast/Standard 时（单文件改动也可选 Fast）。咨询、代码解释、只读检查、文案和环境使用等普通使用不触发。sdlc-fast 合并设计与实施为单一变更记录并保留核心风险检查与验证证据，触及库表变更、核心鉴权、跨模块重构、公共接口破坏性变更、核心账务/费率口径、生产数据或不可逆操作等重型红线时强制走 standard；sdlc-debug 和 sdlc-script 只在用户显式调用时触发；用户未选择 SDLC 的普通局部 Bug 和低风险脚本直接处理。强制校验阶段状态、待确认项、改动边界和验证证据。
 ---
 
 # Software Development Process
@@ -16,6 +16,7 @@ description: 管理聚合文档、确定性状态和评审闭环的软件开发�
 | 全部 SDLC 入口 | `references/task-state.md` | 使用机器状态与确定性转换维护阶段门禁 |
 | `sdlc-design-1`、`sdlc-design-2` | `references/design.md` | 分层完善同一份设计文档并通过 grill 定稿 |
 | `sdlc-implement`、`sdlc-test` | `references/delivery.md` | 在聚合施工/测试文档中实施并验证 |
+| `sdlc-fast` | `references/fast.md` | 轻量快速通道：单一变更记录合并设计与实施、内置验证，触及红线强制升级 standard |
 | `sdlc-debug`、`sdlc-script` | `references/debug-script.md` | 使用单一专用文档独立排查或执行脚本 |
 | `sdlc-solo` | `references/solo.md` | 仅串联标准流程至测试完成并自动 close |
 | `sdlc-close` | `references/close.md` | 校验关闭门禁；未执行测试时经二次确认后收口 |
@@ -23,7 +24,7 @@ description: 管理聚合文档、确定性状态和评审闭环的软件开发�
 
 命令是明确入口，不是唯一触发方式。用户已经明确要求某阶段工作时，不要仅因其没有输入完整命令而拒绝推进。
 
-例外：`sdlc-debug`、`sdlc-script` 必须由用户显式调用。未显式调用时，普通局部 Bug 和低风险脚本走 Direct；中高风险脚本只说明风险并请求用户明确进入 `sdlc-script`，不得自动切换。
+例外：`sdlc-debug`、`sdlc-script` 必须由用户显式调用。未显式调用时，普通局部 Bug 和低风险脚本默认推荐 Direct，用户也可选择 `sdlc-fast`；中高风险脚本只说明风险并请求用户明确进入 `sdlc-script`，不得自动切换。
 
 ## 强制前置检查
 
@@ -36,15 +37,16 @@ description: 管理聚合文档、确定性状态和评审闭环的软件开发�
 
 ## 文档与阶段状态
 
-`onlyAI/task-state.json` 是工作流、阶段、门禁和进度的机器事实源，`status.md` 是自动生成的可读投影与人类状态日志。`workflow` 明确区分 `standard / debug / script`，Close 据此校验对应主文档。按 `references/task-state.md` 调用状态脚本，不得手工改写 `status.md` 顶部关键字段；登记、知识库同步和其他人工说明仍写入正文。
+`onlyAI/task-state.json` 是工作流、阶段、门禁和进度的机器事实源，`status.md` 是自动生成的可读投影与人类状态日志。`workflow` 明确区分 `standard / fast / debug / script`，Close 据此校验对应主文档。按 `references/task-state.md` 调用状态脚本，不得手工改写 `status.md` 顶部关键字段；登记、知识库同步和其他人工说明仍写入正文。
 
-阶段建议值：`design-1`、`design-2`、`implement`、`test`、`debug`、`script`、`close`、`done`。
+阶段建议值：`design-1`、`design-2`、`implement`、`fast`、`test`、`debug`、`script`、`close`、`done`。
 
 各类主文档使用以下状态链（`status.md` 使用中文标签，机器状态使用英文枚举）：
 
 ```text
 设计文档：草稿 → 评审中 → 已定稿          # draft → reviewing → final
 施工文档：草稿 → 评审中 → 可施工 → 已完成  # draft → reviewing → ready → complete
+变更记录（Fast）：草稿 → [评审中] → 已完成 # draft → [reviewing] → complete
 测试文档：草稿 → 评审中 → 已完成          # draft → reviewing → complete
 Debug/脚本主文档：草稿 → 评审中 → 已定稿   # draft → reviewing → final
 ```
@@ -67,15 +69,16 @@ Debug/脚本主文档：草稿 → 评审中 → 已定稿   # draft → reviewi
 ## 共同实施约束
 
 - 严格遵守已定稿施工文档的允许文件清单；需要越界时先更新并重新评审施工文档。
-- 仅当任务属于高风险（Rigorous：权限安全、生产数据、数据库迁移、公共接口、不可逆操作、核心账务/费率口径或复杂架构重构）且当前宿主规则定义了阶段模型分工时，在进入 `design-1` 前提示用户可切换至强推理模型，在 `design-2` 定稿准备进入 `implement` 前提示可切回主力执行模型；常规任务不提示，也不得以此阻断推进。
+- 进入重型 `Standard SDLC`（严格模式：库表变更/数据库迁移、核心鉴权/权限安全、跨模块重构/架构重构、公共接口破坏性变更、生产数据、不可逆操作、核心账务/费率口径等）且当前宿主规则定义了阶段模型分工时，在进入 `design-1` 前提示用户可切换至强推理模型，在 `design-2` 定稿准备进入 `implement` 前提示可切回主力执行模型；`Fast` 等轻量任务不提示，也不得以此阻断推进。
 - `002-施工文档.md` 内的执行记录和文件改动章节是面向人的交付内容；`onlyAI/` 是面向 AI 的上下文、原始操作和验证证据，不能相互替代。
 - 注释遵循仓库既有语言和风格，只为非显然意图、复杂业务与边界条件补充说明，不强制给所有改动添加中文注释。
 - 数据库脚本统一放入 `docs/[需求目录]/sql/`。
 - 文件改动记录优先使用文件路径、符号/函数和改动意图；行号仅作为最终快照的辅助信息。
 - 标准流程施工发现重大设计缺陷时停止当前任务，回退到 `design-2`，更新设计文档并重新通过 grill 门禁。
+- Fast 轻量快速通道合并设计与实施为单一 `001-变更记录.md`，跳过两轮设计拆解与强制 Grill 追问，保留核心风险自检与内置验证证据；涉及库表变更、核心鉴权、跨模块重构、公共接口破坏性变更、核心账务/费率口径、生产数据或不可逆操作时必须走重型 `standard`（途中触及红线立即暂停并通过 `escalate` 升级到 `standard`）。Fast 完成内置验证且代码未再变化时可直接进入 `sdlc-close`（不触发未测试二次确认），完成后需补改则用 `rollback --phase fast` 重新打开，也可按需进入可选 `sdlc-test`。
 - Debug 与 Script 是独立工作流：分别只维护 `Debug排查记录.md` 或 `脚本任务.md`，不补建标准设计、施工或测试文档；通用 `status.md`、`summary.md` 与 `onlyAI/` 仍按门禁维护。
 - 每个阶段开始、结束、阻塞、回退、关键决策、施工任务完成和测试执行后，立即通过状态脚本同步机器状态与 `status.md`；有可信 sessionId 时同频更新 AI 登记。
-- Test 通过后由状态脚本投影为“待关闭 / 95%”；Debug、Script 完成约定目标后投影为“已完成 / 90%”，随后进入 `sdlc-close`，不得用 `update` 伪造“待关闭”。Debug、Script 没有 Solo，Solo 只用于标准流程，并在测试完成后自动执行 `sdlc-close`。只有 Close 通过正常门禁，或在测试完全未执行时完成风险提醒与用户二次确认，且 summary、AI 登记和知识沉淀结果均已留痕，才能写入 `done / 已关闭 / 100%`。
+- Test 通过后由状态脚本投影为“待关闭 / 95%”；Fast 完成内置验证后投影为“已完成 / 80%”（可直接 `sdlc-close` 或进入可选 `sdlc-test`）；Debug、Script 完成约定目标后投影为“已完成 / 90%”，随后进入 `sdlc-close`，不得用 `update` 伪造“待关闭”。Fast 本身已是单阶段快速通道，Debug、Script 没有 Solo，Solo 只用于标准流程，并在测试完成后自动执行 `sdlc-close`。只有 Close 通过正常门禁（含 Fast 内置验证达标直通），或在测试完全未执行时完成风险提醒与用户二次确认，且 summary、AI 登记和知识沉淀结果均已留痕，才能写入 `done / 已关闭 / 100%`。
 - 若环境提供持久记忆能力，可在最终验证后回写；能力不可用时以 `knowledge.md` 与 `summary.md` 记录可复用结论，不得因缺少特定记忆工具阻断交付。
 
 ## 目录约定
@@ -84,8 +87,9 @@ Debug/脚本主文档：草稿 → 评审中 → 已定稿   # draft → reviewi
 docs/[需求目录]/
 ├── 001-设计文档.md               # 标准流程；Design-1/2 共用
 ├── 001-设计文档-评审记录.md      # 可选；评审记录过长时使用
+├── 001-变更记录.md               # Fast 轻量流程主文档（合并轻量设计与实施、内置验证）
 ├── 002-施工文档.md               # 标准流程；含计划、执行和文件改动
-├── 003-测试文档.md               # 标准流程；含用例、证据和结论
+├── 003-测试文档.md               # 标准流程（或 Fast 可选测试）；含用例、证据和结论
 ├── Debug排查记录.md              # Debug 独立流程唯一人类主文档
 ├── 脚本任务.md                    # Script 独立流程唯一人类主文档
 ├── status.md
@@ -108,6 +112,7 @@ docs/[需求目录]/
 
 - `assets/设计文档模板.md`
 - `assets/施工文档模板.md`
+- `assets/变更记录模板.md`
 - `assets/待确认模板.md`
 - `assets/测试文档模板.md`
 - `assets/Debug排查记录模板.md`

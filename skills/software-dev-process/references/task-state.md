@@ -2,13 +2,13 @@
 
 `docs/[任务目录]/onlyAI/task-state.json` 是工作流、阶段、门禁和进度的机器事实源；`status.md` 是面向人的可读投影与状态日志。所有状态变化通过 `scripts/task_state_core.py` 完成，不得手工改写 `status.md` 顶部的系统、任务、工作流、阶段、状态、文档状态、未确认项、进度和更新时间。人工说明、登记结果、知识库同步结果等正文仍写入 `status.md`。
 
-`workflow` 取值为 `standard`、`debug`、`script`。它决定 Close 校验哪一组人类主文档，不能靠补空白文档切换工作流。Schema v3 还用 `review`、`phase_evidence`、`debug_mode`、`script` 和 `close.artifacts` 保存评审、授权、执行与收口证据；v1/v2 状态由脚本兼容升级。
+`workflow` 取值为 `standard`、`fast`（对应 `sdlc-fast`）、`debug`、`script`。它决定 Close 校验哪一组人类主文档，不能靠补空白文档切换工作流（`fast` 途中触及红线必须通过专用 `escalate` 命令升级为 `standard`）。Schema v3 还用 `review`、`phase_evidence`、`debug_mode`、`script`、`escalation` 和 `close.artifacts` 保存评审、授权、执行、升级与收口证据；v1/v2 状态由脚本兼容升级。
 
 ## 目录
 
 - [初始化与迁移](#初始化与迁移)
 - [阶段内更新](#阶段内更新)
-- [标准阶段转换](#标准阶段转换)
+- [标准与快速阶段转换](#标准与快速阶段转换)
 - [Close 转换](#close-转换)
 - [校验](#校验)
 
@@ -18,6 +18,7 @@
 
 ```powershell
 python <state-script> init --task-dir docs/[任务目录] --system [系统] --title [任务]
+python <state-script> init --task-dir docs/[任务目录] --system [系统] --title [任务] --phase fast
 python <state-script> init --task-dir docs/[任务目录] --system [系统] --title [任务] --phase debug --debug-mode diagnose|fix
 python <state-script> init --task-dir docs/[任务目录] --system [系统] --title [任务] --phase script --script-risk low|medium|high --script-environment local|test|staging|production
 ```
@@ -55,7 +56,7 @@ python <state-script> update --task-dir docs/[任务目录] --state root_cause_c
 python <state-script> update --task-dir docs/[任务目录] --state verified --evidence "[验证证据]"
 ```
 
-`open_items > 0` 或存在阻塞项时不能完成阶段。状态脚本还会扫描当前主文档及可选设计评审记录，发现“待决策”“待确认”“未开始”“待执行”“待验证”“阻塞”等当前阶段未完成状态时拒绝完成；不能只把 `open_items` 改为 `0`。设计文档必须为 `final`；Implement 的施工文档必须完成 `review` 并记录证据，先达到 `ready` 才能开始编码，完成状态只能使用 `complete`；Debug 诊断至少为 `root_cause_confirmed`、修复至少为 `verified`；Script 必须为 `verified` 或已验证的 `rolled_back`。Debug/Script 的关键结论同时写入 `phase_evidence`、各自主文档和 `onlyAI/verification.md`，不为此创建标准测试文档。
+`open_items > 0` 或存在阻塞项时不能完成阶段。状态脚本还会扫描当前主文档及可选设计评审记录，发现“待决策”“待确认”“未开始”“待执行”“待验证”“需升级”“阻塞”等当前阶段未完成状态时拒绝完成；不能只把 `open_items` 改为 `0`。设计文档必须为 `final`；Implement 的施工文档必须完成 `review` 并记录证据，先达到 `ready` 才能开始编码，完成状态只能使用 `complete`；Fast 的 `001-变更记录.md` 不强制 Grill，但完成前必须达到 `verified`（附非空内置验证 `phase_evidence`）、文档状态为 `complete`，且“核心风险自检”六项齐全并全部为“未触及”，若存在未确认项触发过评审则须先完成评审；Debug 诊断至少为 `root_cause_confirmed`、修复至少为 `verified`；Script 必须为 `verified` 或已验证的 `rolled_back`。Fast、Debug、Script 的关键结论同时写入 `phase_evidence`、各自主文档和 `onlyAI/verification.md`，不为此强制创建标准测试文档。
 
 独立流程初始化时必须明确授权与风险。迁移的旧状态用配置命令补齐：
 
@@ -74,15 +75,15 @@ python <state-script> approve-script --task-dir docs/[任务目录] --evidence "
 python <state-script> update --task-dir docs/[任务目录] --state executing
 ```
 
-从标准阶段插入 Debug 时，脚本保存原阶段的文档状态、进度、未确认项和阻塞上下文。仅诊断完成后原样恢复；修复并验证后回到原阶段重新验证，若原阶段为失败的 Test，则恢复为 `running` 并等待重新执行测试。
+从标准或快速阶段插入 Debug 时，脚本保存原阶段的文档状态、进度、未确认项和阻塞上下文。仅诊断完成后原样恢复；修复并验证后回到原阶段重新验证，若原阶段为失败的 Test，则恢复为 `running` 并等待重新执行测试。
 
-## 标准阶段转换
+## 标准与快速阶段转换
 
 ```powershell
-# 完成当前 design-1 / design-2 / implement / debug / script
+# 完成当前 design-1 / design-2 / implement / fast / debug / script
 python <state-script> complete --task-dir docs/[任务目录]
 
-# 只允许 design-1 → design-2 → implement → test；完成 Debug 后可返回原阶段
+# 允许 design-1 → design-2 → implement → test，以及 fast → test（可选）；完成 Debug 后可返回原阶段
 python <state-script> start --task-dir docs/[任务目录] --phase design-2
 python <state-script> start --task-dir docs/[任务目录] --phase implement
 python <state-script> start --task-dir docs/[任务目录] --phase test
@@ -91,10 +92,19 @@ python <state-script> start --task-dir docs/[任务目录] --phase debug --debug
 # 发现缺陷时回退；无需把失败阶段伪装为已完成
 python <state-script> rollback --task-dir docs/[任务目录] --phase implement --note "测试发现实现缺陷，返回施工修复"
 python <state-script> rollback --task-dir docs/[任务目录] --phase design-2 --note "施工或测试发现重大设计缺陷"
+python <state-script> rollback --task-dir docs/[任务目录] --phase fast --note "Fast 可选测试发现实现缺陷，返回变更记录修复"
+# 阶段已完成后需要补改：重新打开当前阶段（implement 同理）
+python <state-script> rollback --task-dir docs/[任务目录] --phase fast --note "完成后发现遗漏，重新打开"
 
-# Implement：完成状态必须附实际验证证据
+# Fast 途中触及库表变更、核心鉴权、跨模块重构、公共接口破坏性变更等重型红线时强制升级到 standard
+python <state-script> escalate --task-dir docs/[任务目录] --target-phase design-2 --reason "涉及库表字段变更，升级重型标准流程"
+
+# Implement / Fast：完成状态必须附实际验证证据
 python <state-script> task --task-dir docs/[任务目录] --id T-01 --status in_progress --next-task T-01
 python <state-script> task --task-dir docs/[任务目录] --id T-01 --status completed --evidence "python -m unittest ..." --clear-next
+
+# Fast 内置验证通过后直接标记 verified 与 complete（不强制 Grill）
+python <state-script> update --task-dir docs/[任务目录] --state verified --document-state complete --open-items 0 --evidence "pytest ai_test/ passed" --note "Fast 内置验证通过"
 
 # Test：passed / conditional 必须附证据；conditional 还必须显式接受遗留风险
 python <state-script> test --task-dir docs/[任务目录] --result passed --evidence "12 passed"
@@ -103,11 +113,19 @@ python <state-script> test --task-dir docs/[任务目录] --result conditional -
 
 测试失败写入阻塞并拒绝关闭。不能用 `update` 伪造 `completed`、`awaiting_close`、`closed`，也不能改写已关闭任务。
 
-`rollback` 仅允许标准流程的 `implement → design-2`、`test → implement` 和 `test → design-2`，必须记录原因；Debug 必须先返回原阶段，Close 和已关闭任务不能用此命令回退。旧状态与证据归档到 `onlyAI/rollback-[revision].json`，状态日志记录路径。回退将目标文档恢复为草稿并强制重新评审，施工任务全部恢复为 `planned` 并清空当前验证证据；原文档和归档保留历史事实。只移除“测试未通过”这一阶段阻塞，其他阻塞和未确认项继续保留，需逐项解决。已执行过测试的任务恢复为 `running` 并清除旧通过证据与风险接受状态，重新施工后必须进入 Test 重新验证，不能按“未执行测试”关闭。尚未执行测试的任务保留 `not_started`；旧关闭确认和收口结果全部失效。
+阶段完成后 `task` 命令拒绝继续登记任务，关闭时也会再次检查；存在未完成任务的任务不能关闭。需要补改时用 `rollback` 重新打开该阶段。
+
+Fast 标记 `verified` 时把当前代码内容指纹写入 `verified_fingerprint`。`complete`、`close-request` 和 `close-complete` 会重新比对（已进入可选 `sdlc-test` 的任务以测试结论为准，不再比对）：代码内容变化则拒绝并要求重新验证。指纹只看工作区文件内容，单纯暂存、提交或换行符转换不影响；任务所在的 `docs/` 目录、会话上下文和工具缓存不计入；非 Git 项目不绑定指纹。
+
+`rollback` 允许标准流程的 `implement → design-2`、`test → implement`、`test → design-2`，以及快速流程的 `test → fast`、`close → fast`（尚未 `close-complete`）；已完成的 `implement` 和 `fast` 还可以回退到自身以重新打开。必须记录原因；Debug 必须先返回原阶段，标准流程的 Close 和已关闭任务不能用此命令回退。旧状态与证据归档到 `onlyAI/rollback-[revision].json`，状态日志记录路径。回退将目标文档恢复为草稿，标准流程强制重新评审（Fast 仅在存在未确认项时要求评审），施工任务全部恢复为 `planned` 并清空当前验证证据；原文档和归档保留历史事实。只移除“测试未通过”这一阶段阻塞，其他阻塞和未确认项继续保留，需逐项解决。已执行过测试的任务恢复为 `running` 并清除旧通过证据与风险接受状态，重新施工后必须进入 Test 重新验证，不能按“未执行测试”关闭。尚未执行测试的任务保留 `not_started`；旧关闭确认和收口结果全部失效。
+
+`escalate` 仅允许 `workflow=fast` 的 `fast` 或 `test` 阶段升级为 `workflow=standard`（目标阶段默认 `design-2`，可选 `design-1`），必须提供 `--reason`。旧状态与证据归档到 `onlyAI/escalate-[revision].json`，保留 `001-变更记录.md` 供追溯，打开强制评审门禁并清空下游旧证据，由 `001-设计文档.md` 承接后续标准流程。
 
 ## Close 转换
 
-`close-request` 根据 `workflow` 校验主文档：Standard 使用聚合设计/施工/测试文档，Debug 只使用 `Debug排查记录.md`，Script 只使用 `脚本任务.md`。除文件存在与机器状态外，还会扫描文档残留的未解决状态；`close-complete` 会再次扫描，防止 Close 期间重新引入待办。标准流程中临时插入的 Debug 必须先返回原阶段。
+`close-request` 根据 `workflow` 校验主文档：Standard 使用聚合设计/施工/测试文档，Fast 使用 `001-变更记录.md`（若进入了可选 `sdlc-test` 还需 `003-测试文档.md`），Debug 只使用 `Debug排查记录.md`，Script 只使用 `脚本任务.md`。除文件存在与机器状态外，还会扫描文档残留的未解决状态；`close-complete` 会再次扫描，防止 Close 期间重新引入待办。标准或快速流程中临时插入的 Debug 必须先返回原阶段。
+
+Fast 工作流在完成内置验证（`phase=fast`、`state=completed`、`phase_evidence` 非空、验证后代码未变化且未进入 `sdlc-test`）后，运行 `close-request` 直接进入 `close / ready / 95%`，不触发未测试二次确认；若已进入可选 `sdlc-test`，则必须等待测试达到 `passed` 或 `conditional + --risk-accepted` 后才能关闭。
 
 测试通过或有条件通过且风险已接受时：
 

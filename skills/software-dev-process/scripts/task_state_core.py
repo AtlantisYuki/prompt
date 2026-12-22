@@ -29,12 +29,13 @@ STATE_RELPATH = Path("onlyAI") / "task-state.json"
 LOCK_RELPATH = Path("onlyAI") / ".task-state.lock"
 LOCK_STALE_SECONDS = 60.0
 
-WORKFLOWS = {"standard", "debug", "script"}
+WORKFLOWS = {"standard", "fast", "debug", "script"}
 
 PHASES = {
     "design-1",
     "design-2",
     "implement",
+    "fast",
     "test",
     "debug",
     "script",
@@ -104,6 +105,13 @@ PHASE_STATE_TRANSITIONS = {
         "awaiting_confirmation": {"in_progress", "reviewing", "blocked"},
         "blocked": {"in_progress", "reviewing", "awaiting_confirmation"},
     },
+    "fast": {
+        "in_progress": {"reviewing", "awaiting_confirmation", "verified", "blocked"},
+        "reviewing": {"in_progress", "awaiting_confirmation", "blocked"},
+        "awaiting_confirmation": {"in_progress", "reviewing", "blocked"},
+        "verified": {"in_progress", "blocked"},
+        "blocked": {"in_progress", "reviewing", "awaiting_confirmation"},
+    },
     "test": {
         "in_progress": {"blocked"},
         "blocked": {"in_progress"},
@@ -146,15 +154,43 @@ DOCUMENT_UNRESOLVED_STATES = {
         "回退",
         "待处理",
     },
+    "fast": {
+        "草稿",
+        "评审中",
+        "待确认",
+        "待决策",
+        "未开始",
+        "进行中",
+        "待执行",
+        "待验证",
+        "失败",
+        "未通过",
+        "阻塞",
+        "回退",
+        "待处理",
+        "需升级",
+    },
     "test": {"草稿", "评审中", "待执行", "失败", "未通过", "阻塞", "Open", "开放"},
     "debug": {"草稿", "评审中", "待验证", "待决策", "阻塞"},
     "script": {"草稿", "评审中", "待确认", "待决策", "待执行", "待批准", "阻塞"},
 }
 
+# Fast 核心风险自检的必填红线；变更记录模板须与此保持一致。
+FAST_RISK_DIMENSIONS = (
+    "库表变更",
+    "核心鉴权",
+    "跨模块重构",
+    "公共接口",
+    "核心账务",
+    "生产数据",
+)
+FAST_RISK_CLEAR = "未触及"
+
 PHASE_PROGRESS = {
     "design-1": 10,
     "design-2": 30,
     "implement": 50,
+    "fast": 10,
     "test": 80,
     "debug": 10,
     "script": 10,
@@ -163,6 +199,7 @@ PHASE_COMPLETED_PROGRESS = {
     "design-1": 25,
     "design-2": 45,
     "implement": 75,
+    "fast": 80,
     "debug": 90,
     "script": 90,
 }
@@ -320,6 +357,72 @@ def working_tree_fingerprint(task_dir: Path) -> str:
         with path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verification_excluded(relative: str, docs_prefix: str) -> bool:
+    """判断文件是否属于流程文档、会话上下文或工具缓存，不参与代码指纹。"""
+    parts = relative.split("/")
+    return (
+        relative.startswith(docs_prefix)
+        or relative.endswith(".grok/sdlc-session-context.txt")
+        or any(
+            part in {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+            for part in parts
+        )
+    )
+
+
+def verification_fingerprint(task_dir: Path) -> str | None:
+    """计算验证所针对的代码内容指纹；非 Git 项目返回 None。
+
+    直接读取工作区文件而不使用 Git 对象或 HEAD，因此验证后仅暂存或提交不会改变
+    指纹；忽略回车符，避免 Git 换行转换造成误判。任务所在的 ``docs`` 目录由流程
+    持续更新，不参与计算。
+    """
+    root = find_git_root(task_dir)
+    if root is None:
+        return None
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            capture_output=True,
+            timeout=60,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TaskStateError(f"无法计算验证代码指纹：{exc}") from exc
+
+    relative_task = task_dir.resolve().relative_to(root)
+    docs_dir = next(
+        (item for item in relative_task.parents if item.name == "docs"),
+        relative_task,
+    )
+    docs_prefix = f"{docs_dir.as_posix()}/"
+
+    digest = hashlib.sha256()
+    for raw in sorted({item for item in listed.split(b"\0") if item}):
+        relative = raw.decode("utf-8", errors="surrogateescape")
+        if _verification_excluded(relative, docs_prefix):
+            continue
+        path = root / relative
+        content = hashlib.sha256()
+        try:
+            if path.is_symlink():
+                content.update(os.fsencode(os.readlink(path)))
+            elif path.is_dir():
+                # 子模块或嵌套仓库以其当前提交代表内容。
+                content.update(_run_git(["rev-parse", "HEAD"], path).stdout)
+            elif path.exists():
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        content.update(chunk.replace(b"\r", b""))
+            else:
+                continue
+        except OSError as exc:
+            raise TaskStateError(f"无法计算验证代码指纹：{exc}") from exc
+        digest.update(raw + b"\0" + content.digest())
     return digest.hexdigest()
 
 
@@ -669,6 +772,28 @@ def validate_state(state: dict[str, Any]) -> list[str]:
         errors.append("debug_outcome 必须是 diagnosed、verified 或 null")
     if state["migration"] is not None and not isinstance(state["migration"], dict):
         errors.append("migration 必须是对象或 null")
+    if "escalation" in state and state["escalation"] is not None:
+        escalation = state["escalation"]
+        if not isinstance(escalation, dict):
+            errors.append("escalation 必须是对象或 null")
+        else:
+            for field in (
+                "from_workflow",
+                "from_phase",
+                "target_phase",
+                "reason",
+                "archive",
+                "escalated_at",
+            ):
+                if not isinstance(escalation.get(field), str) or not escalation[
+                    field
+                ].strip():
+                    errors.append(f"escalation.{field} 必须是非空字符串")
+    verified_fingerprint = state.get("verified_fingerprint")
+    if verified_fingerprint is not None and (
+        not isinstance(verified_fingerprint, str) or not verified_fingerprint.strip()
+    ):
+        errors.append("verified_fingerprint 必须是非空字符串或 null")
     if (
         not isinstance(state["revision"], int)
         or isinstance(state["revision"], bool)
@@ -676,10 +801,10 @@ def validate_state(state: dict[str, Any]) -> list[str]:
     ):
         errors.append("revision 必须是正整数")
     close_state_value = close.get("state") if isinstance(close, dict) else None
+    migration_pending = isinstance(state["migration"], dict) and state[
+        "migration"
+    ].get("requires_review")
     if state["phase"] == "close" and close_state_value != "ready":
-        migration_pending = isinstance(state["migration"], dict) and state[
-            "migration"
-        ].get("requires_review")
         if not migration_pending:
             errors.append("phase=close 时 close.state 必须为 ready")
     if state["phase"] == "done":
@@ -691,8 +816,18 @@ def validate_state(state: dict[str, Any]) -> list[str]:
             errors.append("phase=done 时必须为 closed / 100%")
     if close_state_value == "closed" and state["phase"] != "done":
         errors.append("close.state=closed 时 phase 必须为 done")
+    if (
+        state.get("workflow") == "fast"
+        and close_state_value in {"ready", "closed"}
+        and isinstance(test, dict)
+        and test.get("state") == "not_started"
+        and not migration_pending
+        and not state["phase_evidence"]
+    ):
+        errors.append("Fast 未走独立测试时关闭必须有内置验证 phase_evidence")
     workflow_phases = {
         "standard": {"design-1", "design-2", "implement", "test", "debug", "close", "done"},
+        "fast": {"fast", "test", "debug", "close", "done"},
         "debug": {"debug", "close", "done"},
         "script": {"script", "close", "done"},
     }
@@ -795,8 +930,8 @@ class TaskStateStore:
         script_risk: str | None = None,
         script_environment: str | None = None,
     ) -> dict[str, Any]:
-        if phase not in {"design-1", "debug", "script"}:
-            raise TaskStateError("新任务只能从 design-1、debug 或 script 初始化")
+        if phase not in {"design-1", "fast", "debug", "script"}:
+            raise TaskStateError("新任务只能从 design-1、fast、debug 或 script 初始化")
         if phase == "debug" and debug_mode not in {"diagnose", "fix"}:
             raise TaskStateError("Debug 初始化必须指定 debug_mode=diagnose 或 fix")
         if phase == "script":
@@ -817,6 +952,7 @@ class TaskStateStore:
         state_name = "investigating" if phase == "debug" else "in_progress"
         workflow = {
             "design-1": "standard",
+            "fast": "fast",
             "debug": "debug",
             "script": "script",
         }[phase]
@@ -977,6 +1113,12 @@ class TaskStateStore:
             if state_name in {"root_cause_confirmed", "verified", "rolled_back"}:
                 if not evidence_values:
                     raise TaskStateError(f"状态 {state_name} 必须记录 evidence")
+            if state["phase"] == "fast" and state_name == "verified":
+                current_fingerprint = verification_fingerprint(self.task_dir)
+                if state.get("verified_fingerprint") not in {None, current_fingerprint}:
+                    # 代码已变化，旧证据不能继续证明当前实现。
+                    state["phase_evidence"] = []
+                state["verified_fingerprint"] = current_fingerprint
             for value in evidence_values:
                 if value not in state["phase_evidence"]:
                     state["phase_evidence"].append(value)
@@ -1017,6 +1159,15 @@ class TaskStateStore:
                     self._require_review_completed(state)
                 if document_state == "final":
                     raise TaskStateError("施工文档完成状态必须使用 complete，不能使用 final")
+            if state["phase"] == "fast":
+                if document_state == "final":
+                    raise TaskStateError("变更记录完成状态必须使用 complete，不能使用 final")
+                if document_state == "complete" and state["review"]["required"]:
+                    self._require_review_completed(state)
+                if state_name == "verified":
+                    if state["open_items"]:
+                        raise TaskStateError("Fast 存在未确认项时不能标记 verified")
+                    self._require_review_completed(state)
             if document_state == "final" and state["review"]["required"]:
                 self._require_review_completed(state)
             if state_name in {"fixing", "awaiting_approval", "executing"}:
@@ -1070,7 +1221,7 @@ class TaskStateStore:
                 self._require_clear_gates(state)
                 if not state["review"]["evidence"]:
                     raise TaskStateError("完成 Grill/评审必须记录 evidence")
-                if state["phase"] in {"design-1", "design-2", "implement"}:
+                if state["phase"] in {"design-1", "design-2", "implement", "fast"}:
                     self._require_state_transition(state, "in_progress")
                     state["state"] = "in_progress"
             state["review"]["status"] = status
@@ -1267,8 +1418,8 @@ class TaskStateStore:
             self._invalidate_confirmation(state)
             current = state["phase"]
             if phase == "debug" and current != "done":
-                if state["workflow"] != "standard":
-                    raise TaskStateError("只有标准工作流可以插入 Debug 阶段")
+                if state["workflow"] not in {"standard", "fast"}:
+                    raise TaskStateError("只有标准或快速工作流可以插入 Debug 阶段")
                 if current in {"debug", "close"}:
                     raise TaskStateError(f"不能从 {current} 阶段重复或插入 Debug")
                 state["return_phase"] = current
@@ -1288,6 +1439,7 @@ class TaskStateStore:
                     ("design-1", "design-2"),
                     ("design-2", "implement"),
                     ("implement", "test"),
+                    ("fast", "test"),
                 }
                 if current == "debug" and state["state"] == "completed":
                     target = state.get("return_phase")
@@ -1346,6 +1498,8 @@ class TaskStateStore:
             state["open_items"] = 0
             state["blockers"] = []
             state["phase_evidence"] = []
+            if phase != "debug":
+                state.pop("verified_fingerprint", None)
             state["review"] = new_review(phase == "implement")
             state["debug_mode"] = debug_mode if phase == "debug" else None
             if phase == "test":
@@ -1353,20 +1507,35 @@ class TaskStateStore:
             return self._commit(state, "start", note or f"进入 {phase} 阶段")
 
     def rollback_phase(self, phase: str, *, note: str) -> dict[str, Any]:
-        """回退标准流程，归档旧证据并重新打开下游门禁。"""
+        """回退标准或快速流程，归档旧证据并重新打开下游门禁。"""
         if not note.strip():
             raise TaskStateError("回退必须通过 --note 记录原因")
         with self.lock():
             state = self.load()
             self._require_migration_reviewed(state)
             current = state["phase"]
-            allowed = {
-                ("implement", "design-2"),
-                ("test", "design-2"),
-                ("test", "implement"),
+            allowed_by_workflow = {
+                "standard": {
+                    ("implement", "design-2"),
+                    ("test", "design-2"),
+                    ("test", "implement"),
+                    ("implement", "implement"),
+                },
+                "fast": {
+                    ("test", "fast"),
+                    ("fast", "fast"),
+                    ("close", "fast"),
+                },
             }
-            if state["workflow"] != "standard" or (current, phase) not in allowed:
+            allowed = allowed_by_workflow.get(state["workflow"], set())
+            if (current, phase) not in allowed:
                 raise TaskStateError(f"不允许从 {current} 回退到 {phase}")
+            if (
+                current == phase
+                and state["state"] != "completed"
+                and state["close"]["state"] != "awaiting_test_confirmation"
+            ):
+                raise TaskStateError(f"{phase} 阶段尚未完成，可直接继续，无需回退")
             previous = json.loads(json.dumps(state))
             state["phase"] = phase
             state["document_state"] = "draft"
@@ -1380,7 +1549,10 @@ class TaskStateStore:
                 else "awaiting_confirmation" if state["open_items"] else "in_progress"
             )
             state["phase_evidence"] = []
-            state["review"] = new_review(required=True)
+            state.pop("verified_fingerprint", None)
+            state["review"] = new_review(
+                required=(state["workflow"] == "standard" or state["open_items"] > 0)
+            )
             for task in state["execution"]["tasks"].values():
                 task.update(status="planned", evidence=[], updated_at=now_iso())
             state["execution"]["completed_task_ids"] = []
@@ -1402,6 +1574,72 @@ class TaskStateStore:
                 state,
                 "rollback",
                 f"{current} → {phase}：{note.strip()}；旧状态与证据：onlyAI/{archive.name}",
+            )
+
+    def escalate_to_standard(
+        self,
+        *,
+        reason: str,
+        target_phase: str = "design-2",
+    ) -> dict[str, Any]:
+        """因触及 FAST_RISK_DIMENSIONS 所列重型红线，将 fast 工作流升级为 standard。"""
+        if not reason.strip():
+            raise TaskStateError("升级到 standard 必须通过 --reason 记录触发原因")
+        if target_phase not in {"design-1", "design-2"}:
+            raise TaskStateError("升级目标阶段只能是 design-1 或 design-2")
+        with self.lock():
+            state = self.load()
+            self._require_migration_reviewed(state)
+            if state["workflow"] != "fast":
+                raise TaskStateError("只有 fast 工作流可以升级为 standard")
+            current = state["phase"]
+            if current not in {"fast", "test"}:
+                raise TaskStateError(f"当前阶段 {current} 不允许直接升级为 standard")
+            previous = json.loads(json.dumps(state))
+            archive = self.task_dir / "onlyAI" / f"escalate-{previous['revision']}.json"
+            atomic_write_json(archive, previous)
+            timestamp = now_iso()
+            state["workflow"] = "standard"
+            state["phase"] = target_phase
+            state["document_state"] = "draft"
+            state["progress"] = PHASE_PROGRESS[target_phase]
+            state["blockers"] = [
+                item for item in state["blockers"] if item != "测试未通过"
+            ]
+            state["state"] = (
+                "blocked"
+                if state["blockers"]
+                else "awaiting_confirmation" if state["open_items"] else "in_progress"
+            )
+            state["phase_evidence"] = []
+            state.pop("verified_fingerprint", None)
+            state["review"] = new_review(required=True)
+            for task in state["execution"]["tasks"].values():
+                task.update(status="planned", evidence=[], updated_at=timestamp)
+            state["execution"]["completed_task_ids"] = []
+            state["execution"]["next_task_id"] = None
+            state["test"] = {
+                "state": (
+                    "not_started"
+                    if previous["test"]["state"] == "not_started"
+                    else "running"
+                ),
+                "evidence": [],
+                "risk_accepted": False,
+            }
+            state["close"] = new_close_state()
+            state["escalation"] = {
+                "from_workflow": "fast",
+                "from_phase": current,
+                "target_phase": target_phase,
+                "reason": reason.strip(),
+                "archive": f"onlyAI/{archive.name}",
+                "escalated_at": timestamp,
+            }
+            return self._commit(
+                state,
+                "escalate",
+                f"fast/{current} → standard/{target_phase}：{reason.strip()}；旧状态与证据：onlyAI/{archive.name}",
             )
 
     def complete_phase(self, *, note: str | None = None) -> dict[str, Any]:
@@ -1428,6 +1666,26 @@ class TaskStateStore:
                     raise TaskStateError(f"仍有未完成施工任务：{', '.join(incomplete)}")
                 if state["execution"]["next_task_id"] is not None:
                     raise TaskStateError("next_task_id 尚未清空，不能完成 implement")
+            elif phase == "fast":
+                self._require_document(state, {"complete"})
+                if state["state"] != "verified":
+                    raise TaskStateError("Fast 阶段完成前必须先达到 verified 状态")
+                if not state["phase_evidence"]:
+                    raise TaskStateError("Fast 阶段完成前必须记录内置验证 evidence")
+                self._require_verified_code_unchanged(
+                    state, '重新验证后再次运行 update --state verified --evidence "[新证据]"'
+                )
+                tasks = state["execution"]["tasks"]
+                if tasks:
+                    incomplete = sorted(
+                        task_id
+                        for task_id, item in tasks.items()
+                        if item.get("status") != "completed"
+                    )
+                    if incomplete:
+                        raise TaskStateError(f"仍有未完成任务：{', '.join(incomplete)}")
+                    if state["execution"]["next_task_id"] is not None:
+                        raise TaskStateError("next_task_id 尚未清空，不能完成 fast")
             elif phase == "debug":
                 self._require_document(state, {"final", "complete"})
                 if state["debug_mode"] == "unknown":
@@ -1488,15 +1746,29 @@ class TaskStateStore:
         with self.lock():
             state = self.load()
             self._require_migration_reviewed(state)
-            if state["phase"] != "implement":
-                raise TaskStateError("task 命令只能在 implement 阶段使用")
-            if status in {"in_progress", "completed"} and state[
-                "document_state"
-            ] not in {
-                "ready",
-                "complete",
-            }:
+            if state["phase"] not in {"implement", "fast"}:
+                raise TaskStateError("task 命令只能在 implement 或 fast 阶段使用")
+            if state["state"] == "completed":
+                raise TaskStateError(
+                    f"{state['phase']} 阶段已完成，不能再登记任务；"
+                    f"需要返工时先运行 rollback --phase {state['phase']}"
+                )
+            if (
+                state["phase"] == "implement"
+                and status in {"in_progress", "completed"}
+                and state["document_state"]
+                not in {
+                    "ready",
+                    "complete",
+                }
+            ):
                 raise TaskStateError("施工文档未达到 ready，不能开始或完成编码任务")
+            if (
+                state["phase"] == "fast"
+                and status in {"in_progress", "completed"}
+                and state["open_items"] > 0
+            ):
+                raise TaskStateError("Fast 存在未确认项时不能开始或完成任务")
             self._invalidate_confirmation(state)
             tasks = state["execution"]["tasks"]
             item = tasks.setdefault(
@@ -1536,7 +1808,10 @@ class TaskStateStore:
                 state["state"] = "in_progress"
             if tasks:
                 ratio = len(completed) / len(tasks)
-                state["progress"] = min(74, 50 + round(24 * ratio))
+                if state["phase"] == "fast":
+                    state["progress"] = min(75, 20 + round(55 * ratio))
+                else:
+                    state["progress"] = min(74, 50 + round(24 * ratio))
             return self._commit(state, "task", note or f"施工任务 {task_id} → {status}")
 
     def record_test(
@@ -1606,6 +1881,24 @@ class TaskStateStore:
                 raise TaskStateError("有条件通过的遗留风险尚未明确接受")
             self._require_workflow_ready_for_close(state)
             if test_state == "not_started":
+                if state["workflow"] == "fast" and state["phase_evidence"]:
+                    self._require_verified_code_unchanged(
+                        state, "运行 rollback --phase fast 后重新验证并完成"
+                    )
+                    state["phase"] = "close"
+                    state["state"] = "in_progress"
+                    state["document_state"] = "final"
+                    state["progress"] = 95
+                    state["close"]["state"] = "ready"
+                    state["close"]["confirmation"] = state["close"].get("confirmation")
+                    return (
+                        self._commit(
+                            state,
+                            "close-request",
+                            "Fast 内置验证已通过，关闭门禁已就绪",
+                        ),
+                        None,
+                    )
                 token = secrets.token_urlsafe(18)
                 current_fingerprint = fingerprint or working_tree_fingerprint(
                     self.task_dir
@@ -1695,12 +1988,22 @@ class TaskStateStore:
                 raise TaskStateError(
                     "关闭门禁尚未就绪；请先运行 close-request/close-confirm"
                 )
-            if state["test"]["state"] not in {
+            fast_builtin_verified = (
+                state["workflow"] == "fast"
+                and state["test"]["state"] == "not_started"
+                and bool(state["phase_evidence"])
+            )
+            if not fast_builtin_verified and state["test"]["state"] not in {
                 "passed",
                 "conditional",
                 "skipped_confirmed",
             }:
                 raise TaskStateError("测试状态不允许完成关闭")
+            if fast_builtin_verified:
+                self._require_verified_code_unchanged(
+                    state, "运行 rollback --phase fast 后重新验证并完成"
+                )
+            self._require_tasks_completed(state)
             if not (self.task_dir / "summary.md").is_file():
                 raise TaskStateError("缺少 summary.md，不能完成关闭")
             pending_artifacts = [
@@ -1739,6 +2042,10 @@ class TaskStateStore:
             errors.append("phase=done 时 close.state 必须为 closed")
         if state["close"]["state"] == "closed" and state["progress"] != 100:
             errors.append("关闭任务的 progress 必须为 100")
+        if state["phase"] in {"close", "done"}:
+            incomplete = self._incomplete_tasks(state)
+            if incomplete:
+                errors.append(f"关闭阶段仍有未完成任务：{', '.join(incomplete)}")
         return errors
 
     def _display_task_dir(self) -> str:
@@ -1836,6 +2143,28 @@ class TaskStateStore:
             raise TaskStateError(f"仍有阻塞项：{'；'.join(state['blockers'])}")
 
     @staticmethod
+    def _incomplete_tasks(state: dict[str, Any]) -> list[str]:
+        return sorted(
+            task_id
+            for task_id, item in state["execution"]["tasks"].items()
+            if item.get("status") != "completed"
+        )
+
+    @staticmethod
+    def _require_tasks_completed(state: dict[str, Any]) -> None:
+        incomplete = TaskStateStore._incomplete_tasks(state)
+        if incomplete:
+            raise TaskStateError(f"仍有未完成任务，不能关闭：{', '.join(incomplete)}")
+
+    def _require_verified_code_unchanged(
+        self, state: dict[str, Any], recovery: str
+    ) -> None:
+        """拒绝用旧验证证据为已变化的代码背书；非 Git 项目没有指纹可比对。"""
+        expected = state.get("verified_fingerprint")
+        if expected and verification_fingerprint(self.task_dir) != expected:
+            raise TaskStateError(f"内置验证后代码已变化，旧证据失效；请{recovery}")
+
+    @staticmethod
     def _require_review_completed(state: dict[str, Any]) -> None:
         review = state["review"]
         if review["required"] and review["status"] != "completed":
@@ -1914,6 +2243,8 @@ class TaskStateStore:
         return upgraded
 
     def _infer_workflow(self, phase: str) -> str:
+        if phase == "fast":
+            return "fast"
         if phase == "debug":
             return "debug"
         if phase == "script":
@@ -1929,6 +2260,8 @@ class TaskStateStore:
             )
             if standard_new or standard_legacy:
                 return "standard"
+            if (self.task_dir / "001-变更记录.md").is_file():
+                return "fast"
             if (self.task_dir / "脚本任务.md").is_file():
                 return "script"
             if any(
@@ -1939,6 +2272,7 @@ class TaskStateStore:
         return "standard"
 
     def _require_workflow_ready_for_close(self, state: dict[str, Any]) -> None:
+        self._require_tasks_completed(state)
         workflow = state["workflow"]
         phase = state["phase"]
         test_state = state["test"]["state"]
@@ -1958,6 +2292,22 @@ class TaskStateStore:
             )
             if not (valid_untested or valid_tested):
                 raise TaskStateError("标准工作流尚未完成施工或测试关闭门禁")
+        elif workflow == "fast":
+            if phase == "debug":
+                raise TaskStateError("快速工作流中的 Debug 必须先返回原阶段")
+            valid_fast_verified = (
+                phase == "fast"
+                and state["state"] == "completed"
+                and test_state == "not_started"
+                and bool(state["phase_evidence"])
+            )
+            valid_tested = (
+                phase == "test"
+                and state["state"] == "awaiting_close"
+                and test_state in {"passed", "conditional"}
+            )
+            if not (valid_fast_verified or valid_tested):
+                raise TaskStateError("Fast 工作流尚未完成内置验证或可选测试关闭门禁")
         elif workflow == "debug":
             if phase != "debug" or state["state"] != "completed":
                 raise TaskStateError("Debug 工作流尚未完成排查/修复与验证")
@@ -2013,6 +2363,23 @@ class TaskStateStore:
                 if testing is None:
                     raise TaskStateError("缺少标准工作流测试文档：003-测试文档.md")
                 documents.append((testing, "test"))
+        elif workflow == "fast":
+            change_doc = self.task_dir / "001-变更记录.md"
+            if not change_doc.is_file():
+                raise TaskStateError("缺少 Fast 工作流主文档：001-变更记录.md")
+            documents.append((change_doc, "fast"))
+            if include_test:
+                testing = next(
+                    (
+                        self.task_dir / name
+                        for name in ("003-测试文档.md", "005-测试报告.md")
+                        if (self.task_dir / name).is_file()
+                    ),
+                    None,
+                )
+                if testing is None:
+                    raise TaskStateError("缺少 Fast 工作流测试文档：003-测试文档.md")
+                documents.append((testing, "test"))
         elif workflow == "debug":
             debug_document = next(
                 (
@@ -2037,6 +2404,7 @@ class TaskStateStore:
             "design-1": ("001-设计文档.md",),
             "design-2": ("001-设计文档.md",),
             "implement": ("002-施工文档.md",),
+            "fast": ("001-变更记录.md",),
             "test": ("003-测试文档.md",),
             "debug": ("Debug排查记录.md",),
             "script": ("脚本任务.md",),
@@ -2067,6 +2435,48 @@ class TaskStateStore:
                 unresolved.append(f"{path.name}:{line_number}={value}")
         if unresolved:
             raise TaskStateError("主文档仍有未解决项：" + "；".join(unresolved))
+        for path, phase in documents:
+            if phase == "fast":
+                TaskStateStore._require_fast_risk_check(path)
+
+    @staticmethod
+    def _require_fast_risk_check(path: Path) -> None:
+        """要求变更记录的风险自检表逐项存在且判定为“未触及”。"""
+        verdicts: dict[str, list[str]] = {}
+        verdict_index: int | None = None
+        in_table = False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not (stripped.startswith("|") and stripped.endswith("|")):
+                in_table = False
+                verdict_index = None
+                continue
+            cells = [cell.strip(" `*_") for cell in stripped[1:-1].split("|")]
+            if not in_table:
+                in_table = True
+                verdict_index = cells.index("判定") if "判定" in cells else None
+                continue
+            if verdict_index is None or len(cells) <= verdict_index:
+                continue
+            for dimension in FAST_RISK_DIMENSIONS:
+                if cells[0].startswith(dimension):
+                    verdicts.setdefault(dimension, []).append(cells[verdict_index])
+        missing = [item for item in FAST_RISK_DIMENSIONS if item not in verdicts]
+        if missing:
+            raise TaskStateError(
+                f"{path.name} 核心风险自检缺少：{'、'.join(missing)}；"
+                "请按变更记录模板补齐自检表"
+            )
+        unclear = [
+            f"{item}={'/'.join(values) or '空'}"
+            for item, values in verdicts.items()
+            if any(value != FAST_RISK_CLEAR for value in values)
+        ]
+        if unclear:
+            raise TaskStateError(
+                f"{path.name} 核心风险自检必须逐项判定为“{FAST_RISK_CLEAR}”，"
+                f"当前：{'；'.join(unclear)}；触及红线请运行 escalate"
+            )
 
     @staticmethod
     def _document_unresolved_items(
@@ -2131,7 +2541,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--system", required=True)
     init.add_argument("--title", required=True)
     init.add_argument(
-        "--phase", choices=["design-1", "debug", "script"], default="design-1"
+        "--phase", choices=["design-1", "fast", "debug", "script"], default="design-1"
     )
     init.add_argument("--branch")
     init.add_argument(
@@ -2197,10 +2607,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     start.add_argument("--note")
 
-    rollback = sub.add_parser("rollback", help="回退到施工或详细设计并使下游证据失效")
+    rollback = sub.add_parser("rollback", help="回退或重新打开施工、快速实施或详细设计，并使下游证据失效")
     task_dir_argument(rollback)
-    rollback.add_argument("--phase", required=True, choices=["design-2", "implement"])
+    rollback.add_argument("--phase", required=True, choices=["design-2", "implement", "fast"])
     rollback.add_argument("--note", required=True, help="回退原因")
+
+    escalate = sub.add_parser(
+        "escalate", help="触及重型红线时将 fast 工作流升级为 standard"
+    )
+    task_dir_argument(escalate)
+    escalate.add_argument(
+        "--target-phase",
+        choices=["design-1", "design-2"],
+        default="design-2",
+        help="升级后进入的标准阶段，默认 design-2",
+    )
+    escalate.add_argument("--reason", required=True, help="触发升级的红线原因")
 
     review = sub.add_parser("review", help="记录当前阶段 Grill/评审状态和证据")
     task_dir_argument(review)
@@ -2349,6 +2771,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "rollback":
             state = store.rollback_phase(args.phase, note=args.note)
+        elif args.command == "escalate":
+            state = store.escalate_to_standard(
+                reason=args.reason,
+                target_phase=args.target_phase,
+            )
         elif args.command == "review":
             state = store.record_review(
                 args.status,

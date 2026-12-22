@@ -38,9 +38,9 @@
     "system": {"type": "string", "minLength": 1},
     "title": {"type": "string", "minLength": 1},
     "task_dir": {"type": "string", "minLength": 1},
-    "workflow": {"enum": ["standard", "debug", "script"]},
+    "workflow": {"enum": ["standard", "fast", "debug", "script"]},
     "phase": {
-      "enum": ["design-1", "design-2", "implement", "test", "debug", "script", "close", "done"]
+      "enum": ["design-1", "design-2", "implement", "fast", "test", "debug", "script", "close", "done"]
     },
     "state": {
       "enum": [
@@ -68,6 +68,7 @@
     "open_items": {"type": "integer", "minimum": 0},
     "blockers": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
     "phase_evidence": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "verified_fingerprint": {"type": ["string", "null"], "minLength": 1},
     "execution": {
       "type": "object",
       "required": ["tasks", "completed_task_ids", "next_task_id"],
@@ -213,7 +214,7 @@
           ],
           "properties": {
             "phase": {
-              "enum": ["design-1", "design-2", "implement", "test", "debug", "script", "close", "done"]
+              "enum": ["design-1", "design-2", "implement", "fast", "test", "debug", "script", "close", "done"]
             },
             "state": {
               "enum": [
@@ -250,7 +251,31 @@
     "revision": {"type": "integer", "minimum": 1},
     "created_at": {"type": "string", "minLength": 1},
     "updated_at": {"type": "string", "minLength": 1},
-    "migration": {"type": ["object", "null"]}
+    "migration": {"type": ["object", "null"]},
+    "escalation": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": [
+            "from_workflow",
+            "from_phase",
+            "target_phase",
+            "reason",
+            "archive",
+            "escalated_at"
+          ],
+          "properties": {
+            "from_workflow": {"type": "string", "minLength": 1},
+            "from_phase": {"type": "string", "minLength": 1},
+            "target_phase": {"enum": ["design-1", "design-2"]},
+            "reason": {"type": "string", "minLength": 1},
+            "archive": {"type": "string", "minLength": 1},
+            "escalated_at": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    }
   },
   "$defs": {
     "artifactBase": {
@@ -287,6 +312,10 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties": {"workflow": {"const": "fast"}}},
+      "then": {"properties": {"phase": {"enum": ["fast", "test", "debug", "close", "done"]}}}
+    },
     {
       "if": {"properties": {"workflow": {"const": "debug"}}},
       "then": {"properties": {"phase": {"enum": ["debug", "close", "done"]}}}

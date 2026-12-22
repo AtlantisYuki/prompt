@@ -30,7 +30,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init_project.ps1 -Pr
 
 - `repository/AGENTS.md`：项目级（软件开发）模板，由 `init_project.ps1` 初始化为具体项目的 `.agents/AGENTS.md`。含任务路由细化、工具能力与三工具并行检索降级、数据备份与本地真实环境验收、项目知识库及 SDLC 接入。
 - `user/AGENTS.md`：用户级共享正文（跨 Codex / Claude Code / Grok / Antigravity 通用），由 `bootstrap_user.ps1` 同步至 `~/.agents/AGENTS.md`。含交互、安全底线（含禁止未经许可杀进程）、粗路由、登记指针与 CodeGraph 说明；不写单工具特化或软开工具表。
-- `user/GEMINI.md`：Antigravity（`agy`）薄入口模板（部署至 `~/.gemini/GEMINI.md`），首行通过 `@[User Rules](~/.agents/AGENTS.md)` 内联共享正文，下方仅保留 AGY 专属配置（高风险任务 Carbon / Neon 模型分工、通用 Skills 目录说明）。
+- `user/GEMINI.md`：Antigravity（`agy`）薄入口模板（部署至 `~/.gemini/GEMINI.md`），首行通过 `@[User Rules](~/.agents/AGENTS.md)` 内联共享正文，下方仅保留 AGY 专属配置（重型 Standard SDLC Carbon / Neon 阶段模型分工、通用 Skills 目录说明）。
 - `user/CLAUDE.md`：Claude Code 薄入口模板（部署至 `~/.claude/CLAUDE.md`），通过 `@~/.agents/AGENTS.md` 内联共享正文。
 
 业务项目中的 `.agents/AGENTS.md` 从仓库根到当前工作目录逐层累积生效，仅在规则冲突时由更近层级覆盖。本仓库本身不维护业务形态的 `.agents/AGENTS.md`，分发模板只放在 `user/` 与 `repository/`。
@@ -58,6 +58,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init_project.ps1 -Pr
 
 ## 核心流程
 
+标准重型流程（涉及库表变更、核心鉴权、跨模块重构、公共接口破坏性变更、核心账务/费率口径、生产数据或不可逆操作时强制使用）：
+
 ```text
 design-1：在 001-设计文档完成概要层级 → 有疑问时 grill → 决策回写 → 定稿
 design-2：在同一设计文档补齐详细层级 → 有疑问时 grill → 决策回写 → 定稿
@@ -66,12 +68,21 @@ test：003-测试文档内维护风险用例 → 执行证据 → 结论 → 待
 close：前置门禁／未测试二次确认 → 文档收口 → AI 登记 → 知识沉淀 → 已关闭
 ```
 
+轻量快速通道（未触及上述重型红线的常规多文件功能默认可用）：
+
+```text
+fast：在 001-变更记录完成核心风险自检 + 轻量方案 + 实施与内置验证（跳过两轮拆解与强制 grill；途中触及红线通过 escalate 升级 standard）
+test（可选）：按需补做 003-测试文档系统回归；失败可 rollback 回 fast
+close：Fast 内置验证通过直接收口（或可选测试通过后收口）→ 文档收口 → AI 登记 → 知识沉淀 → 已关闭
+```
+
 辅助入口：
 
+- `sdlc-fast`：轻量快速通道；合并设计与实施为单一 `001-变更记录.md`，保留核心风险检查和内置验证证据，跳过两轮设计拆解与强制 Grill 追问；途中触及库表变更、核心鉴权或跨模块重构等红线时暂停并通过 `escalate` 升级到 `standard`。
 - `sdlc-debug`：必须显式调用；只在 `Debug排查记录.md` 维护取证、决定、修改和验证，不补建标准设计/施工文档。
 - `sdlc-script`：必须显式调用；只在 `脚本任务.md` 维护计划、脚本、执行和验证，中高风险强制评审，生产执行独立授权。
-- `sdlc-solo`：只串联 `design → implement → test → close` 标准流程，在低风险可逆决策边界内自动推进，不处理 Debug 或 Script。
-- `sdlc-close`：正常路径在前置流程和测试完成后关闭；测试完全未执行时，警告风险并在用户二次确认后例外关闭。
+- `sdlc-solo`：只串联 `design → implement → test → close` 标准流程，在低风险可逆决策边界内自动推进，不处理 Fast、Debug 或 Script。
+- `sdlc-close`：正常路径在前置流程和测试（或 Fast 内置验证）完成后关闭；Standard/Debug/Script 测试完全未执行时，警告风险并在用户二次确认后例外关闭。
 - `sdlc-history`：查询 PostgreSQL/MySQL 或降级 SQLite 登记，不生成开发文档。
 
 ## 使用方式
@@ -79,13 +90,14 @@ close：前置门禁／未测试二次确认 → 文档收口 → AI 登记 → 
 在 Codex、Claude Code、Grok 或 Antigravity（`agy`）中显式提及 skill 和入口，例如：
 
 ```text
+Use $software-dev-process with sdlc-fast for docs/my-task.
 Use $software-dev-process with sdlc-design-1 for docs/my-task.
 Use $software-dev-process with sdlc-implement for docs/my-task.
 Use $software-dev-process with sdlc-debug in diagnose mode.
 Use $software-dev-process with sdlc-close for docs/my-task.
 ```
 
-Antigravity CLI 中也可通过 `/software-dev-process` 触发，或按阶段切换模型（高风险任务在 `design-1/2` 前切 `/model` 至 Gemini 4 Carbon，`implement/test` 前切回 Gemini 4 Neon）。
+Antigravity CLI 中也可通过 `/software-dev-process` 触发，或按阶段切换模型（重型 `Standard SDLC` 在 `design-1/2` 前切 `/model` 至 Gemini 4 Carbon，`implement/test` 前切回 Gemini 4 Neon；`Fast SDLC` 默认全程使用 Gemini 4 Neon）。
 
 `grill-with-docs` 已安装时优先显式调用它；未安装时，skill 使用内置兼容协议，仍保持一次一个问题、事实自行查证、决定即时回写、ADR/glossary 沉淀和待确认项归零等门禁。
 
@@ -109,9 +121,9 @@ skills/
 
 ## 确定性任务状态
 
-每个新任务使用 `docs/[任务目录]/onlyAI/task-state.json` 作为工作流、阶段、门禁和进度的机器事实源，`workflow` 区分 `standard / debug / script`，`status.md` 由状态脚本投影为面向人的视图并保留状态日志。Schema v3 还记录评审证据、Debug 授权模式、Script 风险/环境/生产批准、阶段结论证据和 Close 收口结果。阶段切换、评审、未确认项、施工任务、测试结论和 Close 都通过 `scripts/task_state_core.py` 的专用命令提交；旧任务先从 `status.md` 迁移并复核，v1/v2 机器状态由脚本兼容升级，不能用手工改字段绕过门禁。
+每个新任务使用 `docs/[任务目录]/onlyAI/task-state.json` 作为工作流、阶段、门禁和进度的机器事实源，`workflow` 区分 `standard / fast / debug / script`，`status.md` 由状态脚本投影为面向人的视图并保留状态日志。Schema v3 还记录评审证据、Debug 授权模式、Script 风险/环境/生产批准、Fast 升级记录（`escalation`）、阶段结论证据和 Close 收口结果。阶段切换、评审、未确认项、施工任务、测试结论、升级和 Close 都通过 `scripts/task_state_core.py` 的专用命令提交；旧任务先从 `status.md` 迁移并复核，v1/v2 机器状态由脚本兼容升级，不能用手工改字段绕过门禁。
 
-状态脚本要求 Implement 完成 Grill 并记录证据后才能进入 `ready`，施工任务完成和测试通过也必须附实际验证证据。未测试关闭使用一次性确认 token；`close-request` 到 `close-confirm` 之间工作树变化会使确认失效，用户确认后以明确留痕为准，不再追加指纹复检。Close 只有在 summary、AI 登记和知识沉淀结果均记录终态与证据后才能完成。
+状态脚本要求 Implement 完成 Grill 并记录证据后才能进入 `ready`，施工任务完成和测试通过也必须附实际验证证据；Fast 不强制 Grill，但要求核心风险自检六项齐全且全部“未触及”、登记任务全部完成，并记录内置验证 `verified + evidence`，且验证后代码未变化，方可完成或直接关闭（可选进入 `sdlc-test`，途中触及红线通过 `escalate` 归档升级到 `standard`，完成后补改用 `rollback --phase fast` 重新打开）。未测试关闭使用一次性确认 token；`close-request` 到 `close-confirm` 之间工作树变化会使确认失效，用户确认后以明确留痕为准，不再追加指纹复检。Close 只有在 summary、AI 登记和知识沉淀结果均记录终态与证据后才能完成。
 
 ## AI 登记后端
 

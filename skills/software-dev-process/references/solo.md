@@ -1,6 +1,6 @@
 # Solo 模式
 
-Solo 只串联标准工作流：`design-1 → design-2 → implement → test → close`。它从当前可信阶段推进到测试完成，并自动执行 `sdlc-close` 收口为 `done / 已关闭 / 100%`，但不突破用户授权和高风险决策门禁。Debug 和 Script 是独立流程，不属于 Solo；当前 `workflow` 为 `debug` 或 `script` 时拒绝启动 Solo，并提示使用对应入口继续。
+Solo 只串联标准工作流：`design-1 → design-2 → implement → test → close`。它从当前可信阶段推进到测试完成，并自动执行 `sdlc-close` 收口为 `done / 已关闭 / 100%`，但不突破用户授权和高风险决策门禁。Fast 本身已是合并设计与实施的单阶段快速通道，Debug 和 Script 是独立流程，均不属于 Solo；当前 `workflow` 为 `fast`、`debug` 或 `script` 时拒绝启动 Solo，并提示使用对应入口继续。
 
 ## 阶段检测
 
@@ -27,7 +27,7 @@ AI 可以自动决定低风险、可逆、不改变需求口径的实现细节�
 - 跳过未执行测试并接受未验证风险；
 - 用户明确要求参与的决定。
 
-Solo 不处理 Debug 或 Script 工作流，也不跳过 implement 的强制施工压测。
+Solo 不处理 Fast、Debug 或 Script 工作流，也不跳过 implement 的强制施工压测。
 
 ## 推进与完成
 
